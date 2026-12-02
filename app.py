@@ -14,6 +14,8 @@ import io
 import json
 import time
 import contextvars
+import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from urllib.parse import quote
 
@@ -486,6 +488,88 @@ def reply_to_pdf(text: str) -> bytes:
 # STREAMLIT FRONTEND
 # =========================================================
 
+# =========================================================
+# REFERENCE PHOTOS
+# The model ends place-related answers with a hidden "PLACES: A | B | C"
+# line (see SYSTEM_PROMPT). We strip it from the chat text, look each name
+# up on Wikipedia (free, no key) and show the lead photo under the answer.
+# =========================================================
+
+_PLACES_RE = re.compile(r"^\s*[*_#> ]*PLACES\s*:[*_ ]*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+_IMG_CACHE = {}  # query -> (title, thumbnail_url, page_url); only successes are kept
+
+
+def split_places(reply: str):
+    """Return (reply_without_PLACES_line, [place names])."""
+    match = None
+    for match in _PLACES_RE.finditer(reply):
+        pass
+    if not match:
+        return reply, []
+    names = [p.strip(" *_`") for p in match.group(1).split("|")]
+    names = [n for n in names if n][:4]
+    clean = (reply[:match.start()] + reply[match.end():]).rstrip()
+    return clean, names
+
+
+def _place_image(query: str):
+    """Best Wikipedia lead image for a place query, or None. Thread-safe (no st calls)."""
+    if query in _IMG_CACHE:
+        return _IMG_CACHE[query]
+    try:
+        r = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query", "format": "json", "generator": "search",
+                "gsrsearch": query, "gsrlimit": 5, "prop": "pageimages",
+                "piprop": "thumbnail", "pithumbsize": 600,
+            },
+            headers=HEADERS, timeout=6,
+        )
+        if r.status_code != 200:
+            return None
+        pages = r.json().get("query", {}).get("pages", {})
+    except Exception:
+        return None
+
+    # Only accept a page whose title shares a word with the place name, so we
+    # don't show an unrelated photo for an obscure place.
+    tokens = {t for t in re.findall(r"\w+", query.split(",")[0].lower()) if len(t) > 2}
+    for page in sorted(pages.values(), key=lambda p: p.get("index", 99)):
+        thumb = page.get("thumbnail", {}).get("source")
+        title = page.get("title", "")
+        if thumb and tokens & set(re.findall(r"\w+", title.lower())):
+            result = (title, thumb, "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")))
+            _IMG_CACHE[query] = result
+            return result
+    return None
+
+
+def get_place_images(names):
+    """Look up all names in parallel (short timeouts). Returns a de-duplicated list."""
+    if not names:
+        return []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(_place_image, names))
+    seen, out = set(), []
+    for res in results:
+        if res and res[0] not in seen:
+            seen.add(res[0])
+            out.append(res)
+    return out
+
+
+def show_place_images(images):
+    if not images:
+        return
+    st.caption("📸 Reference photos")
+    cols = st.columns(len(images))
+    for col, (title, url, page_url) in zip(cols, images):
+        with col:
+            st.image(url, caption=title, use_container_width=True)
+            st.caption(f"[Photo: Wikipedia]({page_url})")
+
+
 st.set_page_config(page_title="Wanderly - Local Travel Guide", page_icon="🧭")
 
 
@@ -609,7 +693,7 @@ with st.sidebar:
     st.markdown(f"👋 Logged in as **{st.session_state.auth_user}**")
     if st.button("➾ Log out"):
         signed_in_with_google = GOOGLE_CONFIGURED and st.user.is_logged_in
-        for key in ("auth_user", "agent", "key", "messages", "chat_history"):
+        for key in ("auth_user", "agent", "key", "messages", "chat_history", "message_images"):
             st.session_state.pop(key, None)
         if signed_in_with_google:
             st.logout()  # clears Streamlit's identity cookie and reruns
@@ -633,7 +717,7 @@ with st.sidebar:
             for name, ok, detail in check_map_services():
                 (st.success if ok else st.error)(f"{name}: {detail}")
     if st.button("🔄 Reset conversation"):
-        for key in ("agent", "key", "messages", "chat_history"):
+        for key in ("agent", "key", "messages", "chat_history", "message_images"):
             st.session_state.pop(key, None)
         st.rerun()
 
@@ -666,6 +750,13 @@ SYSTEM_PROMPT = (
     "user only asks for an itinerary and does not mention downloading, answer it "
     "directly (do not call build_itinerary); they can still use the 'Download last "
     "answer' buttons.\n\n"
+    "PHOTOS: Whenever your answer recommends specific landmarks or attractions (ghats, "
+    "temples, forts, bridges, viewpoints, waterfalls, museums, parks - not restaurants "
+    "and not budget-only answers), finish your reply with ONE last separate line in "
+    "exactly this form, naming the 2-4 most important places with their city so a photo "
+    "can be found: PLACES: Laxman Jhula, Rishikesh | Triveni Ghat, Rishikesh | "
+    "Neelkanth Mahadev Temple, Rishikesh\n"
+    "That line is machine-read and hidden from the user - never mention it or explain it.\n\n"
     "FORMAT: Never use raw HTML such as <br> inside tables or text; use plain markdown "
     "only.\n\n"
     "LANGUAGE: Reply in the same language and style the user writes in: if they write in "
@@ -689,11 +780,14 @@ if "messages" not in st.session_state:
     st.session_state.messages = []       # for rendering chat bubbles
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []   # for the agent's "messages" input
+if "message_images" not in st.session_state:
+    st.session_state.message_images = {}  # message index -> reference photos
 
 # Render past messages
-for role, text in st.session_state.messages:
+for i, (role, text) in enumerate(st.session_state.messages):
     with st.chat_message(role):
         st.markdown(text)
+        show_place_images(st.session_state.message_images.get(i))
 
 user_input = st.chat_input("Ask about attractions, restaurants, or your travel budget...")
 
@@ -733,9 +827,19 @@ if user_input:
                     "rephrasing your question, or click 'Reset conversation' in the sidebar."
                 )
                 # Don't save the failed turn into chat_history - keep it clean for retry.
+        place_names = []
+        if not reply.startswith("Something went wrong"):
+            reply, place_names = split_places(reply)
         st.markdown(reply)
+        images = []
+        if place_names:
+            with st.spinner("Finding reference photos..."):
+                images = get_place_images(place_names)
+            show_place_images(images)
 
     st.session_state.messages.append(("assistant", reply))
+    if images:
+        st.session_state.message_images[len(st.session_state.messages) - 1] = images
 
 # --- Download section ---
 # 1) Structured itinerary (when the build_itinerary tool ran)
