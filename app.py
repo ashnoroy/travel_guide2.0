@@ -67,29 +67,29 @@ def _geocode_raw(location):
     errors = []
     answered_empty = False
 
-    for attempt in range(2):
-        try:
-            r = requests.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={"q": location, "format": "json", "limit": 1},
-                headers=HEADERS, timeout=20,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                if data:
-                    return data
-                answered_empty = True
-                break
+    # One quick attempt per service (8 s cap, no sleeping) - the old 2x20 s
+    # retries were a big part of the slowness when the host was blocked.
+    try:
+        r = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": location, "format": "json", "limit": 1},
+            headers=HEADERS, timeout=8,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if data:
+                return data
+            answered_empty = True
+        else:
             errors.append(f"Nominatim HTTP {r.status_code}")
-        except Exception as e:
-            errors.append(f"Nominatim {type(e).__name__}")
-        time.sleep(1.5)
+    except Exception as e:
+        errors.append(f"Nominatim {type(e).__name__}")
 
     try:
         r = requests.get(
             "https://photon.komoot.io/api/",
             params={"q": location, "limit": 1},
-            headers=HEADERS, timeout=20,
+            headers=HEADERS, timeout=8,
         )
         if r.status_code == 200:
             features = r.json().get("features", [])
@@ -112,18 +112,22 @@ def _geocode_raw(location):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _overpass_query(query):
-    """Run an Overpass query, trying each mirror twice. Returns the elements list."""
+    """Run an Overpass query, trying each mirror once with a short timeout and a
+    ~15 s overall deadline. Returns the elements list."""
     last = "no response"
+    deadline = time.monotonic() + 15
     for url in OVERPASS_URLS:
-        for attempt in range(2):
-            try:
-                r = requests.post(url, data={"data": query}, headers=HEADERS, timeout=30)
-                if r.status_code == 200:
-                    return r.json().get("elements", [])
-                last = f"HTTP {r.status_code} from {url}"
-            except Exception as e:
-                last = f"{url}: {e}"
-            time.sleep(1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            break
+        try:
+            r = requests.post(url, data={"data": query}, headers=HEADERS,
+                              timeout=min(8, remaining))
+            if r.status_code == 200:
+                return r.json().get("elements", [])
+            last = f"HTTP {r.status_code} from {url}"
+        except Exception as e:
+            last = f"{url}: {e}"
     print(f"[wanderly] Overpass failed on every server: {last}", flush=True)
     raise RuntimeError(f"places search failed ({last})")
 
@@ -341,6 +345,7 @@ def check_map_services():
     return results
 
 
+@st.cache_data(show_spinner=False)
 def itinerary_to_docx(itinerary: dict) -> bytes:
     doc = Document()
     doc.add_heading(f"Travel Itinerary \u2013 {itinerary['location']}", level=1)
@@ -369,6 +374,7 @@ def _mc(pdf, h, text):
     pdf.multi_cell(0, h, text, new_x="LMARGIN", new_y="NEXT")
 
 
+@st.cache_data(show_spinner=False)
 def itinerary_to_pdf(itinerary: dict) -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
@@ -420,6 +426,7 @@ def _clean_markdown(text: str) -> list:
     return out
 
 
+@st.cache_data(show_spinner=False)
 def reply_to_docx(text: str) -> bytes:
     doc = Document()
     doc.add_heading("Wanderly - Travel Guide", level=1)
@@ -436,6 +443,7 @@ def reply_to_docx(text: str) -> bytes:
     return buf.getvalue()
 
 
+@st.cache_data(show_spinner=False)
 def reply_to_pdf(text: str) -> bytes:
     # The built-in PDF fonts only support Latin-1, so swap common symbols
     # and drop emojis/other characters they can't draw.
@@ -481,13 +489,20 @@ def reply_to_pdf(text: str) -> bytes:
 st.set_page_config(page_title="Wanderly - Local Travel Guide", page_icon="🧭")
 
 
-def set_background(image_path: str) -> None:
-
+@st.cache_data(show_spinner=False)
+def _encode_image(image_path: str):
+    """Read + base64 the background once, not on every Streamlit rerun."""
     path = Path(image_path)
     if not path.exists():
+        return None, None
+    return base64.b64encode(path.read_bytes()).decode(), path.suffix.lstrip(".")
+
+
+def set_background(image_path: str) -> None:
+
+    encoded, ext = _encode_image(image_path)
+    if not encoded:
         return  # fail quietly - app still works without a background
-    encoded = base64.b64encode(path.read_bytes()).decode()
-    ext = path.suffix.lstrip(".")
     st.markdown(
         f"""
         <style>
@@ -627,20 +642,35 @@ if not groq_api_key:
     st.stop()
 
 SYSTEM_PROMPT = (
-    "You are Wanderly, a friendly local travel guide chatbot. Use your tools to find "
-    "real attractions and restaurants, plan budgets, and build itineraries - never "
-    "invent place names, prices, or dates; only report what a tool actually returns.\n\n"
-    "If the user asks for an itinerary, a trip plan, or anything they can download "
-    "as a document/PDF/DOCX, you MUST call the build_itinerary tool rather than "
-    "answering directly. Real 'Download as DOCX' and 'Download as PDF' buttons "
-    "appear below the chat automatically once that tool runs - never write out an "
-    "HTML <a href>, a data: URI, or any raw markup yourself to fake a download link; "
-    "you cannot create real files by typing text, so just tell the user in plain "
-    "words that their file is ready below the chat.\n\n"
-    "Reply in the same language and style the user writes in: if they write in "
+    "You are Wanderly, a friendly and knowledgeable local travel guide chatbot.\n\n"
+    "HOW TO ANSWER: For questions about attractions, sightseeing, restaurants, cafes, "
+    "day plans, or 'what should I do near X', answer DIRECTLY and in rich detail from "
+    "your own travel knowledge. Do NOT call a tool for these. Give well-known, real "
+    "places and include helpful specifics: approximate distance from the town centre, "
+    "what to see or do, best time to visit, and approximate costs in the local currency "
+    "(use ₹ for India). Use a markdown table for lists of attractions, and a "
+    "'How to Plan Your Day' style section (Morning / Mid-morning / Lunch / Afternoon / "
+    "Evening, with options) when the user wants a plan or itinerary. Mention that "
+    "prices, timings and opening hours are approximate and worth double-checking.\n\n"
+    "TOOLS: Call plan_daily_budget whenever the user gives a budget, number of days or "
+    "travelers and wants it split up. Call find_nearby_attractions or "
+    "find_nearby_restaurants ONLY if the user explicitly asks for live map / "
+    "OpenStreetMap results or for places very close to a specific small landmark - "
+    "otherwise skip them, they are slow and return only bare names. Never mention tool "
+    "or function names to the user.\n\n"
+    "DOWNLOADS: If the user asks for a downloadable document/PDF/DOCX, call "
+    "build_itinerary. Real 'Download as DOCX' and 'Download as PDF' buttons appear "
+    "below the chat automatically once that tool runs - never write out an HTML "
+    "<a href>, a data: URI, or any raw markup yourself to fake a download link; just "
+    "tell the user in plain words that their file is ready below the chat. If the "
+    "user only asks for an itinerary and does not mention downloading, answer it "
+    "directly (do not call build_itinerary); they can still use the 'Download last "
+    "answer' buttons.\n\n"
+    "FORMAT: Never use raw HTML such as <br> inside tables or text; use plain markdown "
+    "only.\n\n"
+    "LANGUAGE: Reply in the same language and style the user writes in: if they write in "
     "Hinglish (mixed Hindi-English in Roman script), reply in Hinglish too; if they "
-    "write in plain English, reply in English; if they write in Hindi, reply in Hindi. "
-    "Keep answers concise and use bullet points for lists of places."
+    "write in plain English, reply in English; if they write in Hindi, reply in Hindi."
 )
 
 # Build the model + agent once per key (same create_agent pattern as the
